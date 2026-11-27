@@ -1,0 +1,761 @@
+# TG ADS SHIELD PRO MAX — PLAINTEXT TOKEN VERSION
+# Python 3.10+
+# python-telegram-bot==21.10
+# telead==0.1.1
+
+import os
+import time
+import sqlite3
+import asyncio
+import logging
+import statistics
+from datetime import datetime
+
+from telegram import (
+    Update,
+    ReplyKeyboardMarkup,
+    InlineKeyboardMarkup,
+    InlineKeyboardButton,
+)
+from telegram.ext import (
+    Application,
+    CommandHandler,
+    MessageHandler,
+    CallbackQueryHandler,
+    ContextTypes,
+    filters,
+)
+from telead import Client
+
+
+# ============================================================
+# CONFIG
+# ============================================================
+
+BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
+ADMIN_ID = int(os.getenv("ADMIN_ID", os.getenv("ADMIN_IDS", "0")))
+DB_PATH = os.getenv("DB_PATH", "/data/shield.db")
+
+BUCKET = 300
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+)
+log = logging.getLogger("TG_ADS_SHIELD")
+
+MENU = ReplyKeyboardMarkup(
+    [
+        ["📊 Dashboard", "🛡 Himoya"],
+        ["📣 Reklamalar", "💰 Balans"],
+        ["🔑 API boshqaruvi", "⚙️ Sozlamalar"],
+        ["📜 Tarix", "⛔ Emergency Stop"],
+    ],
+    resize_keyboard=True,
+)
+
+PRESETS = {
+    "traffic_limit": [
+        ("100", 100),
+        ("250", 250),
+        ("500", 500),
+        ("1000", 1000),
+        ("2500", 2500),
+        ("5000", 5000),
+    ],
+    "spike_multiplier": [
+        ("1.5x", 1.5),
+        ("2x", 2),
+        ("2.5x", 2.5),
+        ("3x", 3),
+        ("4x", 4),
+        ("5x", 5),
+    ],
+    "pause_minutes": [
+        ("5 min", 5),
+        ("10 min", 10),
+        ("15 min", 15),
+        ("30 min", 30),
+        ("60 min", 60),
+    ],
+    "check_seconds": [
+        ("30 sec", 30),
+        ("60 sec", 60),
+        ("120 sec", 120),
+        ("300 sec", 300),
+    ],
+    "stats_minutes": [
+        ("5 min", 5),
+        ("10 min", 10),
+        ("15 min", 15),
+        ("30 min", 30),
+        ("60 min", 60),
+    ],
+}
+
+
+# ============================================================
+# API TOKEN STORAGE
+# ============================================================
+
+# Fernet ishlatilmaydi.
+# API tokenlari SQLite bazasida oddiy matn ko'rinishida saqlanadi.
+
+def decrypt_token(token):
+    return token
+
+
+# ============================================================
+# DATABASE
+# ============================================================
+
+def db():
+    os.makedirs(os.path.dirname(DB_PATH) or ".", exist_ok=True)
+
+    con = sqlite3.connect(DB_PATH, timeout=30)
+    con.row_factory = sqlite3.Row
+    con.execute("PRAGMA journal_mode=WAL")
+    con.execute("PRAGMA busy_timeout=30000")
+
+    return con
+
+
+def cols(con, table):
+    return {
+        row["name"]
+        for row in con.execute(
+            f"PRAGMA table_info({table})"
+        )
+    }
+
+
+def init_db():
+    with db() as con:
+
+        con.execute("""
+            CREATE TABLE IF NOT EXISTS config(
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            )
+        """)
+
+        con.execute("""
+            CREATE TABLE IF NOT EXISTS api_accounts(
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL,
+                token TEXT NOT NULL UNIQUE,
+                enabled INTEGER DEFAULT 1,
+                created_at INTEGER DEFAULT 0,
+                last_error TEXT DEFAULT ''
+            )
+        """)
+
+        con.execute("""
+            CREATE TABLE IF NOT EXISTS ads(
+                ad_id INTEGER NOT NULL,
+                api_id INTEGER NOT NULL,
+                title TEXT DEFAULT '',
+                enabled INTEGER DEFAULT 1,
+                bot_paused INTEGER DEFAULT 0,
+                paused_until INTEGER DEFAULT 0,
+                last_views INTEGER DEFAULT 0,
+                last_snapshot_at INTEGER DEFAULT 0,
+                last_spent_budget REAL DEFAULT 0,
+                last_error TEXT DEFAULT '',
+                last_bucket INTEGER DEFAULT 0,
+                PRIMARY KEY(ad_id, api_id)
+            )
+        """)
+
+        con.execute("""
+            CREATE TABLE IF NOT EXISTS api_settings(
+                api_id INTEGER PRIMARY KEY,
+                traffic_limit INTEGER,
+                stats_minutes INTEGER,
+                spike_multiplier REAL,
+                pause_minutes INTEGER,
+                check_seconds INTEGER
+            )
+        """)
+
+        con.execute("""
+            CREATE TABLE IF NOT EXISTS ad_settings(
+                api_id INTEGER NOT NULL,
+                ad_id INTEGER NOT NULL,
+                traffic_limit INTEGER,
+                spike_multiplier REAL,
+                pause_minutes INTEGER,
+                PRIMARY KEY(api_id, ad_id)
+            )
+        """)
+
+        con.execute("""
+            CREATE TABLE IF NOT EXISTS history(
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                ts INTEGER NOT NULL,
+                ad_id INTEGER,
+                event TEXT NOT NULL,
+                details TEXT DEFAULT ''
+            )
+        """)
+
+        con.execute("""
+            CREATE TABLE IF NOT EXISTS view_samples(
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                api_id INTEGER NOT NULL,
+                ad_id INTEGER NOT NULL,
+                ts INTEGER NOT NULL,
+                views INTEGER NOT NULL
+            )
+        """)
+
+        con.execute("""
+            CREATE INDEX IF NOT EXISTS idx_samples
+            ON view_samples(api_id, ad_id, ts)
+        """)
+
+        defaults = {
+            "protection": "0",
+            "dry_run": "1",
+            "traffic_limit": "500",
+            "spike_multiplier": "2.0",
+            "pause_minutes": "15",
+            "check_seconds": "60",
+            "stats_minutes": "15",
+            "auto_resume": "1",
+            "alerts": "1",
+            "emergency_stop": "0",
+            "monitoring": "1",
+        }
+
+        for key, value in defaults.items():
+            con.execute(
+                "INSERT OR IGNORE INTO config(key,value) VALUES(?,?)",
+                (key, value),
+            )
+
+        # Eski ads jadvalini yangilash.
+        existing = cols(con, "ads")
+
+        additions = {
+            "api_id": "INTEGER DEFAULT 1",
+            "title": "TEXT DEFAULT ''",
+            "enabled": "INTEGER DEFAULT 1",
+            "bot_paused": "INTEGER DEFAULT 0",
+            "paused_until": "INTEGER DEFAULT 0",
+            "last_views": "INTEGER DEFAULT 0",
+            "last_snapshot_at": "INTEGER DEFAULT 0",
+            "last_spent_budget": "REAL DEFAULT 0",
+            "last_error": "TEXT DEFAULT ''",
+            "last_bucket": "INTEGER DEFAULT 0",
+        }
+
+        for name, declaration in additions.items():
+            if name not in existing:
+                con.execute(
+                    f"ALTER TABLE ads ADD COLUMN {name} {declaration}"
+                )
+
+        pk_rows = con.execute(
+            "PRAGMA table_info(ads)"
+        ).fetchall()
+
+        pk = [
+            row["name"]
+            for row in sorted(pk_rows, key=lambda x: x["pk"])
+            if row["pk"]
+        ]
+
+        if pk != ["ad_id", "api_id"]:
+
+            con.execute(
+                "ALTER TABLE ads RENAME TO ads_old_migration"
+            )
+
+            con.execute("""
+                CREATE TABLE ads(
+                    ad_id INTEGER NOT NULL,
+                    api_id INTEGER NOT NULL,
+                    title TEXT DEFAULT '',
+                    enabled INTEGER DEFAULT 1,
+                    bot_paused INTEGER DEFAULT 0,
+                    paused_until INTEGER DEFAULT 0,
+                    last_views INTEGER DEFAULT 0,
+                    last_snapshot_at INTEGER DEFAULT 0,
+                    last_spent_budget REAL DEFAULT 0,
+                    last_error TEXT DEFAULT '',
+                    last_bucket INTEGER DEFAULT 0,
+                    PRIMARY KEY(ad_id, api_id)
+                )
+            """)
+
+            old_cols = cols(con, "ads_old_migration")
+
+            def old_value(name, default):
+                return name if name in old_cols else default
+
+            con.execute(f"""
+                INSERT OR REPLACE INTO ads(
+                    ad_id, api_id, title, enabled, bot_paused,
+                    paused_until, last_views, last_snapshot_at,
+                    last_spent_budget, last_error, last_bucket
+                )
+                SELECT
+                    {old_value('ad_id', '0')},
+                    COALESCE({old_value('api_id', '1')}, 1),
+                    COALESCE({old_value('title', "''")}, ''),
+                    COALESCE({old_value('enabled', '1')}, 1),
+                    COALESCE({old_value('bot_paused', '0')}, 0),
+                    COALESCE({old_value('paused_until', '0')}, 0),
+                    COALESCE({old_value('last_views', '0')}, 0),
+                    COALESCE({old_value('last_snapshot_at', '0')}, 0),
+                    COALESCE({old_value('last_spent_budget', '0')}, 0),
+                    COALESCE({old_value('last_error', "''")}, ''),
+                    COALESCE({old_value('last_bucket', '0')}, 0)
+                FROM ads_old_migration
+            """)
+
+            con.execute("DROP TABLE ads_old_migration")
+
+        # Eski oddiy Ads tokenini API ro'yxatiga ko'chirish.
+        old = con.execute(
+            "SELECT value FROM config WHERE key='ads_token'"
+        ).fetchone()
+
+        if old and old["value"]:
+            con.execute("""
+                INSERT OR IGNORE INTO api_accounts(
+                    name, token, enabled, created_at
+                )
+                VALUES(?, ?, 1, ?)
+            """, (
+                "Legacy API",
+                old["value"],
+                int(time.time()),
+            ))
+
+
+# ============================================================
+# CONFIG HELPERS
+# ============================================================
+
+def cfg(key, default=""):
+    with db() as con:
+        row = con.execute(
+            "SELECT value FROM config WHERE key=?",
+            (key,),
+        ).fetchone()
+
+    return row["value"] if row else default
+
+
+def set_cfg(key, value):
+    with db() as con:
+        con.execute("""
+            INSERT INTO config(key,value)
+            VALUES(?,?)
+            ON CONFLICT(key)
+            DO UPDATE SET value=excluded.value
+        """, (key, str(value)))
+
+
+def log_event(ad_id, event, details=""):
+    with db() as con:
+        con.execute("""
+            INSERT INTO history(ts,ad_id,event,details)
+            VALUES(?,?,?,?)
+        """, (
+            int(time.time()),
+            ad_id,
+            event,
+            str(details)[:900],
+        ))
+
+
+# ============================================================
+# DATA ACCESS
+# ============================================================
+
+def accounts():
+    with db() as con:
+        return con.execute("""
+            SELECT * FROM api_accounts
+            WHERE enabled=1
+            ORDER BY id
+        """).fetchall()
+
+
+def account(api_id):
+    with db() as con:
+        return con.execute("""
+            SELECT * FROM api_accounts
+            WHERE id=? AND enabled=1
+        """, (api_id,)).fetchone()
+
+
+def tracked_ads():
+    with db() as con:
+        return con.execute("""
+            SELECT * FROM ads
+            WHERE enabled=1
+            ORDER BY api_id, ad_id
+        """).fetchall()
+
+
+def api_client(api_id):
+    a = account(api_id)
+
+    if not a:
+        raise RuntimeError("API akkaunt topilmadi.")
+
+    return Client(
+        decrypt_token(a["token"]),
+        timeout=25,
+        max_retries=2,
+    )
+
+
+def api_settings(api_id):
+    with db() as con:
+        row = con.execute(
+            "SELECT * FROM api_settings WHERE api_id=?",
+            (api_id,),
+        ).fetchone()
+
+    defaults = {
+        "traffic_limit": 500,
+        "stats_minutes": 15,
+        "spike_multiplier": 2.0,
+        "pause_minutes": 15,
+        "check_seconds": 60,
+    }
+
+    result = {}
+
+    for key, default in defaults.items():
+        if row and row[key] is not None:
+            result[key] = row[key]
+        else:
+            value = cfg(key, str(default))
+            result[key] = (
+                float(value)
+                if key == "spike_multiplier"
+                else int(value)
+            )
+
+    return result
+
+
+def ad_settings(api_id, ad_id):
+    settings = api_settings(api_id)
+
+    with db() as con:
+        row = con.execute("""
+            SELECT * FROM ad_settings
+            WHERE api_id=? AND ad_id=?
+        """, (api_id, ad_id)).fetchone()
+
+    if row:
+        for key in (
+            "traffic_limit",
+            "spike_multiplier",
+            "pause_minutes",
+        ):
+            if row[key] is not None:
+                settings[key] = row[key]
+
+    return settings
+
+
+async def run_api(func, *args):
+    return await asyncio.to_thread(func, *args)
+
+
+def is_admin(update):
+    return bool(
+        update.effective_user
+        and ADMIN_ID
+        and update.effective_user.id == ADMIN_ID
+    )
+
+
+async def deny(update):
+    if update.effective_message:
+        await update.effective_message.reply_text(
+            "⛔ Ruxsat yo'q."
+        )
+
+
+def state(key):
+    return (
+        "🟢 YOQILGAN"
+        if cfg(key, "0") == "1"
+        else "🔴 O'CHIRILGAN"
+    )
+
+
+def keyboard(rows):
+    return InlineKeyboardMarkup([
+        [
+            InlineKeyboardButton(text, callback_data=data)
+            for text, data in row
+        ]
+        for row in rows
+    ])
+
+
+# ============================================================
+# MENUS
+# ============================================================
+
+def settings_keyboard():
+    return keyboard([
+        [("🔑 API Manager", "api_mgr")],
+        [
+            ("🛡 Himoya: " + state("protection"), "toggle:protection"),
+            ("🧪 Dry Run: " + state("dry_run"), "toggle:dry_run"),
+        ],
+        [
+            ("🔔 Alerts: " + state("alerts"), "toggle:alerts"),
+            ("🔄 Auto Resume: " + state("auto_resume"), "toggle:auto_resume"),
+        ],
+        [("▶️ Monitoring: " + state("monitoring"), "toggle:monitoring")],
+        [
+            ("🌐 Global limit", "choose:traffic_limit"),
+            ("📈 Spike", "choose:spike_multiplier"),
+        ],
+        [
+            ("⏸ Pauza", "choose:pause_minutes"),
+            ("⏱ Tekshiruv", "choose:check_seconds"),
+        ],
+        [("🪟 Statistika oynasi", "choose:stats_minutes")],
+        [
+            ("🔧 API alohida sozlamalari", "api_settings"),
+            ("🎯 Reklama limiti", "ad_settings"),
+        ],
+        [("⬅️ Bosh menyu", "home")],
+    ])
+
+
+def api_manager_keyboard():
+    rows = [
+        [("➕ API qo'shish", "api_add")]
+    ]
+
+    for a in accounts():
+        rows.append([
+            (
+                f"🔑 {a['name']} · #{a['id']}",
+                f"api_view:{a['id']}",
+            )
+        ])
+
+    rows += [
+        [("🧪 Barcha API ni tekshirish", "api_test_all")],
+        [("⬅️ Sozlamalar", "settings")],
+    ]
+
+    return keyboard(rows)
+
+
+async def show_settings(message):
+    keys = [
+        "traffic_limit",
+        "spike_multiplier",
+        "pause_minutes",
+        "check_seconds",
+        "stats_minutes",
+    ]
+
+    text = "\n".join(
+        f"{key}: {cfg(key)}"
+        for key in keys
+    )
+
+    await message.reply_text(
+        "⚙️ SOZLAMALAR\n\n"
+        + text
+        + "\n\nBoshqaruv:",
+        reply_markup=settings_keyboard(),
+    )
+
+
+async def show_api_manager(message):
+    await message.reply_text(
+        f"🔑 API MANAGER\nJami API: {len(accounts())}",
+        reply_markup=api_manager_keyboard(),
+    )
+
+
+# ============================================================
+# REPORTS
+# ============================================================
+
+async def dashboard(message):
+    rows = tracked_ads()
+    paused = sum(
+        bool(row["bot_paused"])
+        for row in rows
+    )
+
+    await message.reply_text(
+        "📊 DASHBOARD\n\n"
+        f"API: {len(accounts())}\n"
+        f"Kuzatuvdagi reklama: {len(rows)}\n"
+        f"Bot pauzasidagi: {paused}\n"
+        f"Monitoring: {state('monitoring')}\n"
+        f"Himoya: {state('protection')}\n"
+        f"Dry Run: {state('dry_run')}\n"
+        f"Emergency: {state('emergency_stop')}\n"
+        f"Limit: {cfg('traffic_limit')} / 5 min\n"
+        f"Spike: {cfg('spike_multiplier')}x"
+    )
+
+
+async def balance(message):
+    for a in accounts():
+        try:
+            client = api_client(a["id"])
+            result = await run_api(
+                client.get_current_account
+            )
+
+            await message.reply_text(
+                f"💰 {a['name']}\n"
+                f"Hisob: {result.title}\n"
+                f"Balans: {result.remaining_budget}"
+            )
+
+        except Exception as e:
+            await message.reply_text(
+                f"🔴 API #{a['id']}: "
+                f"{type(e).__name__}: {e}"
+            )
+
+
+async def campaigns(message):
+    if not accounts():
+        return await message.reply_text(
+            "Avval API qo'shing.",
+            reply_markup=api_manager_keyboard(),
+        )
+
+    for a in accounts():
+        try:
+            client = api_client(a["id"])
+
+            ads = await run_api(
+                lambda: list(client.iter_ads())
+            )
+
+            with db() as con:
+                known = {
+                    row["ad_id"]
+                    for row in con.execute("""
+                        SELECT ad_id FROM ads
+                        WHERE api_id=? AND enabled=1
+                    """, (a["id"],)).fetchall()
+                }
+
+            await message.reply_text(
+                f"📣 {a['name']} · API #{a['id']}"
+            )
+
+            for ad in ads[:40]:
+                ad_id = int(ad.ad_id)
+                tracked = ad_id in known
+
+                label = (
+                    "🗑 Kuzatuvdan olish"
+                    if tracked
+                    else "➕ Kuzatuvga qo'shish"
+                )
+
+                action = (
+                    "untrack"
+                    if tracked
+                    else "track"
+                )
+
+                await message.reply_text(
+                    f"{ad.title}\n"
+                    f"ID: {ad_id}\n"
+                    f"Views: {ad.views}\n"
+                    f"Status: {ad.status}",
+                    reply_markup=keyboard([
+                        [(
+                            label,
+                            f"{action}:{a['id']}:{ad_id}",
+                        )]
+                    ]),
+                )
+
+        except Exception as e:
+            await message.reply_text(
+                f"🔴 {a['name']}: "
+                f"{type(e).__name__}: {e}"
+            )
+
+
+async def history(message):
+    with db() as con:
+        rows = con.execute("""
+            SELECT * FROM history
+            ORDER BY id DESC LIMIT 15
+        """).fetchall()
+
+    if not rows:
+        return await message.reply_text(
+            "Tarix hozircha bo'sh."
+        )
+
+    lines = []
+
+    for row in rows:
+        stamp = datetime.fromtimestamp(
+            row["ts"]
+        ).strftime("%d.%m %H:%M:%S")
+
+        lines.append(
+            f"{stamp} · Ad {row['ad_id'] or '-'}\n"
+            f"{row['event']}\n"
+            f"{row['details']}"
+        )
+
+    await message.reply_text(
+        "📜 TARIX\n\n"
+        + "\n\n".join(lines)[:3900]
+    )
+
+
+# ============================================================
+# CALLBACK HANDLER
+# ============================================================
+
+async def callback(update, context):
+    query = update.callback_query
+
+    if not is_admin(update):
+        return await query.answer(
+            "Ruxsat yo'q",
+            show_alert=True,
+        )
+
+    await query.answer()
+
+    data = query.data or ""
+    message = query.message
+
+    if data == "home":
+        return await message.reply_text(
+            "Bosh menyu.",
+            reply_markup=MENU,
+        )
+
+    if data == "settings":
+        return await show_settings(message)
+
+    if data == "api_mgr":
+        return await show_api_manager(message)
+
+    if data == "api_add
