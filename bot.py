@@ -445,8 +445,8 @@ def api_client(api_id, fast=False):
 
     return Client(
         account["token"],
-        timeout=8 if fast else 25,
-        max_retries=0 if fast else 2,
+        timeout=15,
+max_retries=1,
     )
 
 
